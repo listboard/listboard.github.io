@@ -464,6 +464,14 @@ input[type=checkbox] { accent-color: var(--accent); width: auto; }
 .prio { font-size: .7rem; font-weight: 700; letter-spacing: .04em; }
 .prio-high { color: var(--bad); }
 .prio-low { color: var(--muted); }
+/* The card's rank within what its lane is showing. A quiet note under
+   everything else, separated by a hairline so it never reads as a tag. */
+.card-rank {
+  margin-top: .45rem; padding-top: .3rem;
+  border-top: 1px dashed var(--line);
+  font-size: .68rem; color: var(--muted); font-variant-numeric: tabular-nums;
+  letter-spacing: .02em;
+}
 
 /* Drag states. The original stays in place as a ghost so the column does not
    jump around underneath the pointer. */

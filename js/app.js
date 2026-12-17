@@ -218,6 +218,9 @@ function normalizeTask(t) {
 }
 
 var data = loadData();
+/* Boards saved before priority spanned projects numbered each project's lane
+   from zero, so those orders collide; this folds them into one list. */
+densifyOrders();
 var ui = loadJSON(KEY_UI, {}) || {};
 if (typeof ui !== 'object') ui = {};
 
@@ -355,9 +358,42 @@ function tasksOf(projectId) {
   });
 }
 
+/* ── Priority ─────────────────────────────────────────────────────────────
+   Every lane is one priority list across every project: `order` ranks a task
+   against everything else in its status, not just its own project. A project
+   board is then a subsequence of that list, so a card's priority on any view
+   is simply its position among the cards the view is showing. Ties (old data,
+   imports) break on creation time and id so the order is always stable. */
+function byOrder(a, b) {
+  return (a.order - b.order) ||
+    (a.created < b.created ? -1 : a.created > b.created ? 1 : 0) ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+/* The whole priority list for a lane, every project included. */
+function globalLane(status) {
+  return liveTasks().filter(function (t) { return t.status === status; }).sort(byOrder);
+}
+
+/* An order below everything already in the lane: where new arrivals go. */
+function bottomOrder(status, exceptId) {
+  var max = null;
+  liveTasks().forEach(function (t) {
+    if (t.status === status && t.id !== exceptId && (max === null || t.order > max)) max = t.order;
+  });
+  return max === null ? 0 : max + 10;
+}
+
+/* Renumbers every lane densely. Run on load and after an import, which is
+   where orders from per-project numbering or another device can collide. */
+function densifyOrders() {
+  statusIds().forEach(function (s) {
+    globalLane(s).forEach(function (t, i) { t.order = i * 10; });
+  });
+}
+
 function laneOf(projectId, status) {
-  return tasksOf(projectId).filter(function (t) { return t.status === status; })
-    .sort(function (a, b) { return a.order - b.order; });
+  return tasksOf(projectId).filter(function (t) { return t.status === status; }).sort(byOrder);
 }
 
 function logActivity(t, what) {
@@ -378,52 +414,79 @@ function addTask(fields) {
     created: nowISO(),
     updated: nowISO()
   });
-  /* New work lands at the top of its lane, where you will see it. */
-  var lane = laneOf(t.project, t.status);
-  t.order = lane.length ? lane[0].order - 10 : 0;
+  /* New work starts at the lowest priority of its lane; dragging it up is
+     how it earns a place. */
+  t.order = bottomOrder(t.status);
   logActivity(t, 'Created');
   data.tasks.push(t);
   save();
   return t;
 }
 
-/* Moves a task to a lane, and optionally to a position within it. `beforeId`
-   is the task it should land above, or null for the end of the lane. */
-function moveTask(id, status, beforeId) {
-  var t = taskById(id);
-  if (!t) return;
-  var from = t.status;
-  t.status = status;
-  if (from !== status) {
-    logActivity(t, statusLabel(from) + ' → ' + statusLabel(status));
-    touch(t);
-  }
-  /* Renumber the whole destination lane so orders stay dense and comparable
-     however many times a card has been dragged. */
-  var lane = laneOf(t.project, status).filter(function (x) { return x.id !== id; });
-  var at = lane.length;
+/* Moves a set of tasks into a lane as one block, at a position in its priority
+   list. `beforeId` is the task the block lands above; failing that, `afterId`
+   is the task it lands below; with neither it goes to the bottom. Both anchors
+   are visible cards, which is what lets a filtered view reorder without
+   disturbing the cards it hides: they keep their place around the block.
+   The block keeps the order its tasks already had (lane by lane, then by
+   priority), so dragging a selection never shuffles it. */
+function moveGroup(ids, status, beforeId, afterId) {
+  var group = ids.map(taskById).filter(function (t) { return t && !t.archived; });
+  if (!group.length) return;
+  var lanes = statusIds();
+  group.sort(function (a, b) {
+    return (lanes.indexOf(a.status) - lanes.indexOf(b.status)) || byOrder(a, b);
+  });
+  var inGroup = {};
+  group.forEach(function (t) { inGroup[t.id] = true; });
+
+  /* Where the anchor sits, counted in cards that are not moving. An anchor
+     inside the block itself (a drop next to one of the dragged cards) still
+     resolves, to the gap that card would leave. */
+  var full = globalLane(status);
+  var idx = full.length;
+  var i;
   if (beforeId) {
-    for (var i = 0; i < lane.length; i++) if (lane[i].id === beforeId) { at = i; break; }
+    for (i = 0; i < full.length; i++) if (full[i].id === beforeId) { idx = i; break; }
+  } else if (afterId) {
+    for (i = 0; i < full.length; i++) if (full[i].id === afterId) { idx = i + 1; break; }
   }
-  lane.splice(at, 0, t);
-  lane.forEach(function (x, i) { x.order = i * 10; });
+  var at = 0;
+  for (i = 0; i < idx; i++) if (!inGroup[full[i].id]) at++;
+
+  group.forEach(function (t) {
+    if (t.status !== status) {
+      logActivity(t, statusLabel(t.status) + ' → ' + statusLabel(status));
+      t.status = status;
+      touch(t);
+    }
+  });
+  var rest = full.filter(function (t) { return !inGroup[t.id]; });
+  Array.prototype.splice.apply(rest, [at, 0].concat(group));
+  /* Renumber the whole lane so orders stay dense however often cards move. */
+  rest.forEach(function (t, n) { t.order = n * 10; });
   save();
+}
+
+function moveTask(id, status, beforeId, afterId) {
+  moveGroup([id], status, beforeId, afterId);
 }
 
 function setStatus(id, status) {
   var t = taskById(id);
   if (!t || t.status === status) return;
-  /* Coming in from a button rather than a drag, so it goes to the top of the
-     lane: it is the thing you just acted on. */
-  var lane = laneOf(t.project, status);
-  moveTask(id, status, lane.length ? lane[0].id : null);
+  /* Coming in from a button rather than a drag, so it arrives at the lowest
+     priority of the lane, like anything else new to it. */
+  moveTask(id, status, null, null);
 }
 
 /* ── Selection ────────────────────────────────────────────────────────────
    Shift-click (or ctrl/cmd-click) puts cards in a selection, which the lane
-   buttons and a drag then act on together. It is board-only and deliberately
-   not persisted: a selection is a thing you are doing right now, not state
-   worth surviving a reload. */
+   buttons and a drag then act on together. It holds through filter and
+   project changes, so a set picked on one project's board can be dragged into
+   place on the all-projects board, but it is deliberately not persisted: a
+   selection is a thing you are doing right now, not state worth surviving a
+   reload. */
 var selection = [];
 
 function isSelected(id) { return selection.indexOf(id) >= 0; }
@@ -441,27 +504,37 @@ function clearSelection(silent) {
   if (!silent) toast('Selection cleared');
 }
 
-/* Selected tasks that are still on the board. A card can leave underneath a
-   selection (archived from its panel, project switched), so every consumer
-   reads through this rather than trusting the id list. */
+/* Selected tasks that are still live. A card can leave underneath a selection
+   (archived or deleted from its panel), so every consumer reads through this
+   rather than trusting the id list. Cards the current filter hides are still
+   selected: they are just out of view. */
 function selectedTasks() {
-  var onBoard = {};
-  tasksOf(currentProject()).forEach(function (t) { onBoard[t.id] = t; });
-  return selection.map(function (id) { return onBoard[id]; }).filter(Boolean);
+  return selection.map(taskById).filter(function (t) { return t && !t.archived; });
 }
 
-/* Moves a whole selection into a lane, keeping the order the cards were in.
-   Sequential single moves against the same anchor preserve that order: each
-   one lands immediately above the anchor, so the group arrives in sequence. */
-function moveMany(ids, status, beforeId) {
-  var order = {};
-  statuses().forEach(function (s) {
-    laneOf(currentProject(), s.id).forEach(function (t, i) {
-      order[t.id] = statusIds().indexOf(s.id) * 10000 + i;
-    });
+/* Ids of every card the board is showing right now, in lane order. */
+function visibleCardIds() {
+  return $$('#board .card').map(function (c) { return c.dataset.id; });
+}
+
+/* Adds every card in view to the selection, keeping whatever else was
+   already picked on another view. */
+function selectAllShown() {
+  var added = 0;
+  visibleCardIds().forEach(function (id) {
+    if (!isSelected(id)) { selection.push(id); added++; }
   });
-  ids.slice().sort(function (a, b) { return (order[a] || 0) - (order[b] || 0); })
-    .forEach(function (id) { moveTask(id, status, beforeId); });
+  renderBoard();
+  return added;
+}
+
+/* Sends a selection into a lane from the selection bar. Cards already in
+   that lane stay where they are; the rest arrive together at the bottom. */
+function moveMany(ids, status) {
+  moveGroup(ids.filter(function (id) {
+    var t = taskById(id);
+    return t && t.status !== status;
+  }), status, null, null);
 }
 
 /* Archiving is the ordinary way a task leaves the board, and it is completely
@@ -529,10 +602,9 @@ function reopenTask(id, quiet) {
   t.archived = false;
   logActivity(t, 'Reopened into ' + statusLabel(t.status));
   touch(t);
-  /* Back to the top of its lane: whatever its old neighbours were doing while
-     it was away, this is the card you just acted on. */
-  var lane = laneOf(t.project, t.status).filter(function (x) { return x.id !== id; });
-  t.order = lane.length ? lane[0].order - 10 : 0;
+  /* Back in at the lowest priority of its lane: whatever its old neighbours
+     did while it was away, its old position means nothing now. */
+  t.order = bottomOrder(t.status, id);
   save();
   renderAll();
   if (!quiet) toast('Reopened into ' + statusLabel(t.status));
@@ -1112,7 +1184,8 @@ function projTagHTML(id) {
   return '<span class="tag proj-tag" title="Project">@' + esc(projectName(id)) + '</span>';
 }
 
-function cardHTML(t) {
+/* `rank` and `of` are the card's priority within what its lane is showing. */
+function cardHTML(t, rank, of) {
   var h = '<div class="card' + (isSelected(t.id) ? ' selected' : '') +
     '" data-id="' + esc(t.id) + '" style="--st:' + statusHue(t.status) + '">';
   if (t.title) h += '<div class="card-title">' + esc(t.title) + '</div>';
@@ -1145,6 +1218,11 @@ function cardHTML(t) {
   }
   var foot = left + (right ? '<span class="spacer"></span>' + right : '');
   if (foot) h += '<div class="card-foot">' + foot + '</div>';
+  if (rank) {
+    h += '<div class="card-rank" title="Priority ' + rank + ' of ' + of + ' in ' +
+      esc(statusLabel(t.status)) + ' on this view. Drag to change it.">Priority ' +
+      rank + ' of ' + of + '</div>';
+  }
   return h + '</div>';
 }
 
@@ -1162,8 +1240,6 @@ function renderBoard() {
 
   renderBoardProjChips();
   renderBoardTagChips();
-
-  renderSelBar();
 
   var host = $('#board');
   var html = '';
@@ -1194,7 +1270,10 @@ function renderBoard() {
           s.id === 'new' ? 'Drop a task here' : 'Nothing ' + s.label.toLowerCase()) +
         '</div>';
     }
-    shown.forEach(function (t) { html += cardHTML(t); });
+    /* Priority is the position among what the lane shows: on one project's
+       board (or with a project filter) that is the project's own ranking, on
+       all projects it is the whole lane's. */
+    shown.forEach(function (t, i) { html += cardHTML(t, i + 1, lane.length); });
     html += '</div>';
     if (hidden) {
       html += '<button class="col-more" data-showall="1">Show ' + hidden + ' more closed</button>';
@@ -1202,25 +1281,36 @@ function renderBoard() {
     html += '</section>';
   });
   host.innerHTML = html;
+  /* After the lanes, because the bar counts how much of the selection this
+     view is showing. */
+  renderSelBar();
 }
 
 function renderSelBar() {
   var picked = selectedTasks();
-  /* An id list that no longer matches anything on the board means the cards
-     went away under it; drop them rather than showing a stale count. */
+  /* An id list that no longer matches a live task means the cards went away
+     under it; drop them rather than showing a stale count. */
   if (picked.length !== selection.length) {
     selection = picked.map(function (t) { return t.id; });
   }
   var bar = $('#selBar');
   if (!picked.length) { bar.hidden = true; return; }
   bar.hidden = false;
-  $('#selCount').textContent = plural(picked.length, 'task') + ' selected';
+  var shown = {};
+  visibleCardIds().forEach(function (id) { shown[id] = true; });
+  var away = picked.filter(function (t) { return !shown[t.id]; }).length;
+  $('#selCount').textContent = plural(picked.length, 'task') + ' selected' +
+    (away ? ' (' + away + ' not in view)' : '');
+  $('#selCount').title = away
+    ? 'Selected cards this view hides still move with the rest when you drag or use a lane button.'
+    : '';
   /* Only lanes the selection is not already entirely in are worth offering. */
   $('#selActs').innerHTML = statuses().map(function (s) {
     var all = picked.every(function (t) { return t.status === s.id; });
     return '<button class="mini"' + (all ? ' disabled' : '') +
       ' data-selmove="' + s.id + '">' + esc(s.label) + '</button>';
-  }).join('') + '<button class="mini" data-selarchive="1">Archive</button>';
+  }).join('') + '<button class="mini" data-selarchive="1">Archive</button>' +
+    '<button class="mini" data-selall="1" title="Add every card in view to the selection (Ctrl+A)">Select all shown</button>';
 }
 
 /* Only worth showing on the all-projects board: anywhere else every card is
@@ -1803,10 +1893,9 @@ function wireDrawer(t) {
     t.project = this.value;
     logActivity(t, 'Moved to ' + projectName(t.project) + ' (from ' + from + ')');
     touch(t);
-    /* The lane it lands in is a different lane, so give it a fresh position at
-       the top rather than an order borrowed from the old project. */
-    var lane = laneOf(t.project, t.status).filter(function (x) { return x.id !== t.id; });
-    t.order = lane.length ? lane[0].order - 10 : 0;
+    /* New to that project's list, so it starts at the lowest priority there
+       (which is also the bottom of the lane across every project). */
+    t.order = bottomOrder(t.status, t.id);
     save();
     drawActivity(t);
     renderAll();
@@ -1943,6 +2032,11 @@ function cardUnderPoint(x, y, exceptEl) {
   }
   return null;
 }
+function nextCard(el) {
+  var n = el.nextElementSibling;
+  while (n && !n.classList.contains('card')) n = n.nextElementSibling;
+  return n;
+}
 function colUnderPoint(x, y) {
   var els = document.elementsFromPoint ? document.elementsFromPoint(x, y) : [document.elementFromPoint(x, y)];
   for (var i = 0; i < els.length; i++) {
@@ -2007,18 +2101,27 @@ function moveDrag(x, y) {
 
   var col = colUnderPoint(x, y);
   $$('.col').forEach(function (c) { c.classList.toggle('drop-into', c === col); });
-  if (!col) { if (drag.line.parentNode) drag.line.parentNode.removeChild(drag.line); drag.before = undefined; return; }
+  if (!col) { if (drag.line.parentNode) drag.line.parentNode.removeChild(drag.line); drag.before = drag.after = undefined; return; }
 
   var body = $('.col-body', col);
   var over = cardUnderPoint(x, y, drag.card);
+  /* The anchor is always a card this view shows: the one the line sits above,
+     or, past the last card, the last card itself. Landing next to a visible
+     neighbour is what keeps cards hidden by a filter in their places. The
+     next card is found before the line moves, since once inserted the line
+     is the nearest sibling itself. */
   if (over && over.parentNode === body) {
     var r = over.getBoundingClientRect();
     var after = y > r.top + r.height / 2;
+    var next = after ? nextCard(over) : over;
     body.insertBefore(drag.line, after ? over.nextSibling : over);
-    drag.before = after ? (over.nextElementSibling && over.nextElementSibling.dataset.id) || null : over.dataset.id;
+    drag.before = next ? next.dataset.id : null;
+    drag.after = next ? null : over.dataset.id;
   } else {
+    var cards = $$('.card', body);
     body.appendChild(drag.line);
     drag.before = null;
+    drag.after = cards.length ? cards[cards.length - 1].dataset.id : null;
   }
   drag.col = col.dataset.status;
 }
@@ -2033,7 +2136,7 @@ function endDrag(commit) {
   document.body.classList.remove('dragging-card');
 
   var id = drag.card && drag.card.dataset.id;
-  var to = drag.col, before = drag.before;
+  var to = drag.col, before = drag.before, afterId = drag.after;
   var wasActive = drag.active;
   drag = null;
 
@@ -2042,17 +2145,18 @@ function endDrag(commit) {
     var moved = t && t.status !== to;
     /* Dragging a card that is part of a selection drags the whole selection,
        which is the only thing that would not surprise someone who just picked
-       five cards on purpose. */
+       five cards on purpose. That includes selected cards the current view
+       hides: they were picked on another view to be ranked here. The
+       selection stays, so the block can be nudged again. */
     if (isSelected(id) && selection.length > 1) {
-      var ids = selectedTasks().map(function (x) { return x.id; });
-      var n = selectedTasks().filter(function (x) { return x.status !== to; }).length;
-      moveMany(ids, to, before || null);
-      clearSelection(true);
+      var picked = selectedTasks();
+      var n = picked.filter(function (x) { return x.status !== to; }).length;
+      moveGroup(picked.map(function (x) { return x.id; }), to, before || null, afterId || null);
       renderBoard(); renderList(); renderCounts();
       if (n) toast(plural(n, 'task') + ' → ' + statusLabel(to));
       return;
     }
-    moveTask(id, to, before || null);
+    moveTask(id, to, before || null, afterId || null);
     renderBoard(); renderList(); renderCounts();
     if (moved) toast(statusLabel(to));
   }
@@ -2294,7 +2398,8 @@ function deleteStatus(st) {
       ' will move to ' + statusLabel(to) + '.'
     : 'Remove the ' + st.label + ' lane?';
   if (!window.confirm(msg)) return;
-  held.forEach(function (t) {
+  held.sort(byOrder).forEach(function (t) {
+    t.order = bottomOrder(to);
     t.status = to;
     logActivity(t, st.label + ' lane removed, moved to ' + statusLabel(to));
     touch(t);
@@ -2381,7 +2486,7 @@ function addExamples() {
       created: nowISO(),
       updated: nowISO()
     });
-    t.order = i * 10;
+    t.order = bottomOrder(t.status);
     (e.comments || []).forEach(function (c) {
       t.comments.push({ id: uid(), body: c, created: nowISO() });
     });
@@ -2914,6 +3019,7 @@ function importData(file) {
         updatedT++;
       }
     });
+    densifyOrders();
     save();
     if (incoming.theme === 'light' || incoming.theme === 'dark') setTheme(incoming.theme);
     renderAll();
@@ -3060,7 +3166,8 @@ function init() {
     boardFilter.q = '';
     boardFilter.not = noExclusions();
     $('#boardSearch').value = '';
-    selection = [];
+    /* The selection is kept: picking cards on one board and ranking them on
+       another is the point of it. */
     renderAll();
   });
   $('#btnQuickAdd').addEventListener('click', quickAdd);
@@ -3106,13 +3213,14 @@ function init() {
       var picked = selectedTasks();
       var to = mv.dataset.selmove;
       var n = picked.filter(function (t) { return t.status !== to; }).length;
-      moveMany(picked.map(function (t) { return t.id; }), to, null);
+      moveMany(picked.map(function (t) { return t.id; }), to);
       clearSelection(true);
       renderAll();
       toast(plural(n, 'task') + ' → ' + statusLabel(to));
       return;
     }
     if (e.target.closest('[data-selarchive]')) { archiveMany(selectedTasks()); return; }
+    if (e.target.closest('[data-selall]')) { selectAllShown(); return; }
     if (e.target.closest('#selClear')) clearSelection(true);
   });
 
@@ -3383,6 +3491,15 @@ function init() {
       if ($('#moreSheet').classList.contains('open')) { closeMore(); return; }
       if (selection.length) { clearSelection(true); return; }
       if (typing) document.activeElement.blur();
+      return;
+    }
+    /* Ctrl/Cmd+A on the board selects every card in view, adding to anything
+       already picked on another view, instead of highlighting page text. */
+    if (!typing && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey &&
+        (e.key === 'a' || e.key === 'A') && onTab('board') && !openId) {
+      e.preventDefault();
+      if (selectAllShown()) return;
+      if (!visibleCardIds().length) toast('No cards in view to select');
       return;
     }
     if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
