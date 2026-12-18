@@ -1218,7 +1218,7 @@ function cardHTML(t, rank, of) {
   }
   var foot = left + (right ? '<span class="spacer"></span>' + right : '');
   if (foot) h += '<div class="card-foot">' + foot + '</div>';
-  if (rank) {
+  if (rank && !ui.hideRank) {
     h += '<div class="card-rank" title="Priority ' + rank + ' of ' + of + ' in ' +
       esc(statusLabel(t.status)) + ' on this view. Drag to change it.">Priority ' +
       rank + ' of ' + of + '</div>';
@@ -1614,6 +1614,25 @@ function renderTags() {
 }
 
 /* ── Rendering: settings ──────────────────────────────────────────────── */
+/* Whether board cards carry their "Priority i of N" note. A per-browser
+   display preference like the theme, so it lives with the UI state rather
+   than in the board data or a backup. */
+function renderRankToggle() {
+  var hide = !!ui.hideRank;
+  [['#btnRankShow', false], ['#btnRankHide', true]].forEach(function (pair) {
+    var b = $(pair[0]);
+    b.classList.toggle('on', hide === pair[1]);
+    b.setAttribute('aria-pressed', hide === pair[1] ? 'true' : 'false');
+  });
+}
+
+function setRankShown(show) {
+  ui.hideRank = !show;
+  saveUI();
+  renderRankToggle();
+  renderBoard();
+}
+
 function renderStorageStatus() {
   var bytes = 0;
   var raw = storageGet(KEY_DATA);
@@ -1676,6 +1695,7 @@ function renderAll() {
   renderProjects();
   renderTags();
   renderStorageStatus();
+  renderRankToggle();
 }
 
 /* ── The task drawer ──────────────────────────────────────────────────── */
@@ -3407,6 +3427,8 @@ function init() {
   $('#btnRemoveExamples').addEventListener('click', removeExamples);
   $('#btnThemeDark').addEventListener('click', function () { setTheme('dark'); });
   $('#btnThemeLight').addEventListener('click', function () { setTheme('light'); });
+  $('#btnRankShow').addEventListener('click', function () { setRankShown(true); });
+  $('#btnRankHide').addEventListener('click', function () { setRankShown(false); });
   $('#btnExport').addEventListener('click', exportData);
   /* Only shown where the share sheet can take a file; there is no fallback
      worth offering, since Export already covers the manual route. */

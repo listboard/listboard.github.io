@@ -30,6 +30,8 @@ to sign up for.
   re-rank it; in a filtered view it lands next to its visible neighbours and
   the hidden cards keep their places. New tasks, and anything sent into a
   lane by a button or reopened from the archive, start at the bottom.
+  Settings → Card priority hides the note if you would rather not see it;
+  dragging still re-ranks either way.
 - **Bulk moves.** Shift-click (or ctrl/cmd-click) cards to select several,
   or press Ctrl/Cmd+A to select every card in view. Then send the whole group
   to a lane, archive it, or drag any one card and the rest come with it as a
