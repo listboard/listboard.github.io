@@ -23,9 +23,21 @@ to sign up for.
   `#tags` picked out), a link or image becomes its URL, and the link text or
   image alt text becomes the title. Several links at once become several
   tasks.
+- **Priority.** Every lane is a ranked list. Each card shows its priority at
+  the bottom (`Priority 3 of 12`), counted within what the lane is showing:
+  on one project's board, or with a project filter, that is the project's own
+  ranking; on the all-projects board it is the whole lane's. Drag a card to
+  re-rank it; in a filtered view it lands next to its visible neighbours and
+  the hidden cards keep their places. New tasks, and anything sent into a
+  lane by a button or reopened from the archive, start at the bottom.
 - **Bulk moves.** Shift-click (or ctrl/cmd-click) cards to select several,
-  then send the whole group to a lane, archive it, or drag any one card and
-  the rest come with it. The Closed lane also has an **Archive all** button.
+  or press Ctrl/Cmd+A to select every card in view. Then send the whole group
+  to a lane, archive it, or drag any one card and the rest come with it as a
+  block, in their existing order, to re-rank them together. A selection holds
+  through filter and project changes: pick cards on one project's board,
+  switch to all projects, and drag them into place among everything else
+  (the selection bar says how many are out of view). The Closed lane also has
+  an **Archive all** button.
 - **Your own lanes.** New, In progress and Closed ship with every board and
   cannot be removed, though they can be renamed and recoloured. Add your own
   in Settings for anything else: a Backlog in front, a Blocked in the middle,
